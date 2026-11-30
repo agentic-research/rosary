@@ -4,13 +4,24 @@
     "name": "Agentic Research"
   },
   "metadata": {
-    "description": "ART ecosystem plugins — rosary orchestrator, agents, evolve loops"
+    "description": "ART ecosystem plugins \u2014 rosary orchestrator, agents, evolve loops"
   },
   "plugins": [
     {
       "name": "rosary",
       "source": "./",
-      "description": "Autonomous work orchestrator — beads, agents, evolve loops, seam discovery",
+      "description": "Autonomous work orchestrator \u2014 beads, agents, evolve loops, seam discovery",
+      "version": "0.1.0",
+      "author": {
+        "name": "Agentic Research"
+      },
+      "repository": "https://github.com/agentic-research/rosary",
+      "license": "AGPL-3.0"
+    },
+    {
+      "name": "rosary-hud",
+      "source": "./plugins/rosary-hud",
+      "description": "Rosary in the Claude Code UI \u2014 rsry health in the status line, the branch's bead above the prompt, /bead, and bd / git add -A guards",
       "version": "0.1.0",
       "author": {
         "name": "Agentic Research"

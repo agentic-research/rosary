@@ -1,0 +1,17 @@
+{
+  "name": "rosary-hud",
+  "version": "0.1.0",
+  "description": "Rosary in the Claude Code UI: rsry server health, the branch's bead and its close condition above the prompt, /bead, and guards for the bd CLI and git add -A.",
+  "types": "./types/index.d.ts",
+  "license": "AGPL-3.0",
+  "network": {
+    "hosts": [
+      "127.0.0.1:8383"
+    ]
+  },
+  "author": {
+    "name": "Agentic Research",
+    "url": "https://rosary.bot"
+  },
+  "repository": "https://github.com/agentic-research/rosary"
+}

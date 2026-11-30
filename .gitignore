@@ -57,6 +57,8 @@
 !/.pre-commit-config.yaml
 !/.github
 !/.claude-plugin
+# Claude Code mods (hooks-module plugins) listed in .claude-plugin/marketplace.json.
+!/plugins
 !/.semgrep
 !/.semgrepignore
 
