@@ -1,11 +1,10 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
-import type { BranchBead, Counts, Health } from '../types'
+import type { BranchBead, Health } from '../types'
 
 // Values the drawing reads. They live in $.state so a hot reload keeps them.
 const health = atom({ plugin: 'rosary-hud', key: 'health' } as const, 'unknown' as Health)
-const counts = atom({ plugin: 'rosary-hud', key: 'counts' } as const, null as Counts | null)
 const bead = atom({ plugin: 'rosary-hud', key: 'bead' } as const, null as BranchBead | null)
 const isBandHidden = atom({ plugin: 'rosary-hud', key: 'isBandHidden' } as const, false)
 
@@ -15,10 +14,10 @@ const REFRESH_MS = 15_000
 const RESTART = 'launchctl kickstart -k gui/$(id -u)/com.rosary.serve'
 
 // DESIGN.md palette, the same as ~/.claude/statusline-rosary.sh.
-const SAGE = '#73b873'
-const AMBER = '#e09452'
-const TEAL = '#66ada6'
 const LAVENDER = '#9473c7'
+
+/** Terminal bead states: the band collapses to one dim line. */
+const CLOSED = new Set(['done', 'closed', 'deadletter'])
 
 /** A branch named after a bead: `<prefix>-<6 hex>` then `-…` or the end. */
 const BRANCH_BEAD = /^([a-z][a-z0-9.-]*?-[0-9a-f]{6})(?:-|$)/
@@ -40,21 +39,6 @@ async function isServerUp($: EngineInterface): Promise<boolean> {
     return true
   } catch {
     return false
-  }
-}
-
-async function readCounts($: EngineInterface): Promise<Counts | null> {
-  const run = await $.process.run([RSRY, 'status', '--json'], { timeoutMs: 10_000 })
-  if (run.exitCode !== 0) return null
-  const all = JSON.parse(run.stdout)
-  // Scope to this checkout's repo when rsry knows it; the fleet total otherwise.
-  const top = await $.process.run(['git', 'rev-parse', '--show-toplevel'], { timeoutMs: 5_000 })
-  const name = top.exitCode === 0 ? top.stdout.trim().split('/').pop() : undefined
-  const json = (name !== undefined && all.repos?.[name]) || all
-  return {
-    ready: Number(json.dispatchable ?? 0),
-    active: Number(json.in_progress ?? 0),
-    blocked: Number(json.blocked ?? 0),
   }
 }
 
@@ -84,10 +68,6 @@ async function refresh($: EngineInterface): Promise<void> {
     $.ui.toast(`rsry MCP server is down — rsry_* tools will fail. Restart: ${RESTART}, then /mcp`)
   }
   // Each read stands alone: a failing one keeps the last good value.
-  try {
-    const c = await readCounts($)
-    if (c !== null) await update($, counts, () => c)
-  } catch {}
   try {
     const b = await readBranchBead($)
     await update($, bead, () => b)
@@ -164,37 +144,40 @@ export const register: Register = on => {
     return next({ ...e, props: { ...e.props, text } })
   })
 
-  // --- Band above the prompt: the branch's bead and its close condition -------
+  // --- Band above the prompt: the branch's bead, one line, close condition while open ----
+  // Counts live in the statusLine; the band carries only what the statusLine can't:
+  // which bead this branch is for and what closes it.
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
     const b = await read($, bead)
     if (e.props.hasSurvey || b === null || (await read($, isBandHidden))) return next(e)
-    const c = await read($, counts)
     const { Box, Text, Button, Link } = $.ui.resolve(e)
+    const hide = <Button key="hide" label="Hide" onPress={() => update($, isBandHidden, () => true)} />
+    if (CLOSED.has(b.status)) {
+      return (
+        <Box gap={1}>
+          <Text dimColor wrap="truncate-end">
+            ✓ {b.id} is {b.status} — this branch's work has landed; switch to the trunk
+          </Text>
+          {hide}
+        </Box>
+      )
+    }
     return (
       <Box flexDirection="column">
-        <Box>
-          <Text color={LAVENDER}>◆ {b.id} </Text>
-          <Text dimColor>
-            P{b.priority} {b.issueType} · {b.status}{' '}
-          </Text>
-          <Text>{b.title}</Text>
-        </Box>
-        <Text dimColor maxLines={2}>
-          close when: {b.acceptance || '(no close condition — the close gate will refuse this bead)'}
-        </Text>
-        <Box>
-          {c !== null ? (
-            <Text>
-              <Text color={SAGE}>{c.ready} ready</Text>
-              <Text dimColor> · </Text>
-              <Text color={AMBER}>{c.active} active</Text>
-              <Text dimColor> · </Text>
-              <Text color={TEAL}>{c.blocked} blocked </Text>
+        <Box gap={1}>
+          <Text wrap="truncate-end">
+            <Text color={LAVENDER}>◆ {b.id}</Text>
+            <Text dimColor>
+              {' '}P{b.priority} {b.issueType} · {b.status} ·{' '}
             </Text>
-          ) : null}
+            {b.title}
+          </Text>
           {b.prUrl ? <Link href={b.prUrl} label="PR" /> : null}
-          <Button key="hide" label="Hide" onPress={() => update($, isBandHidden, () => true)} />
+          {hide}
         </Box>
+        <Text dimColor wrap="truncate-end">
+          ↳ close when: {b.acceptance || 'no close condition — the close gate will refuse this bead'}
+        </Text>
       </Box>
     )
   })
