@@ -3491,19 +3491,18 @@ pub async fn run_close_merged_with_config(
                     b.id, b.acceptance_criteria
                 );
                 if !dry_run
-                    && let Err(e) = store
-                        .add_comment(
-                            &b.id,
-                            &format!(
-                                "PR merged ({pr_url}), but NOT auto-closed — this bead's \
-                                 acceptance_criteria requires verification close-merged can't \
-                                 provide: \"{}\". Close manually once actually verified, or \
-                                 update the condition if a merge alone is sufficient.",
-                                b.acceptance_criteria
-                            ),
-                            "rosary",
-                        )
-                        .await
+                    && let Err(e) = add_comment_once(
+                        &*store,
+                        &b.id,
+                        &format!(
+                            "PR merged ({pr_url}), but NOT auto-closed — this bead's \
+                             acceptance_criteria requires verification close-merged can't \
+                             provide: \"{}\". Close manually once actually verified, or \
+                             update the condition if a merge alone is sufficient.",
+                            b.acceptance_criteria
+                        ),
+                    )
+                    .await
                 {
                     eprintln!(
                         "close-merged: failed to record refusal comment for {}: {e:#}",
@@ -3735,6 +3734,37 @@ fn merged_closures_for(resolved: &Path) -> Vec<vcs::MergedClosure> {
 /// replay into the raw store it just restored the projection into, and the
 /// post-merge sweep can pass whatever `connect_bead_store` hands it. Neither
 /// path writes the projection: under ADR-0024 amendment A only the hooks do.
+/// rosary-5a6db9: post `body` as a rosary comment unless an identical one is
+/// already on the bead. The close-merged sweeps run every ~15 minutes and keep
+/// re-matching a merged PR whose bead stays open (unmet condition, planning
+/// bead, open children), so an unconditional write re-posted the same comment
+/// each run: 75 copies on mache-1bf0d8. Deleted comments count as present: a
+/// refusal someone deleted was dismissed, so it must not come back.
+async fn add_comment_once(store: &dyn store::BeadStore, issue_id: &str, body: &str) -> Result<()> {
+    let existing = store.list_comments(issue_id, true).await?;
+    if existing.iter().any(|c| c.text == body) {
+        return Ok(());
+    }
+    store.add_comment(issue_id, body, "rosary").await
+}
+
+/// rosary-5a6db9: `log_event` unless this exact (type, detail) is already
+/// recorded on the bead, for the same reason as [`add_comment_once`]. Best
+/// effort like `log_event`: a failed read falls through to logging.
+async fn log_event_once(
+    store: &dyn store::BeadStore,
+    issue_id: &str,
+    event_type: &str,
+    detail: &str,
+) {
+    if let Ok(details) = store.list_event_details(issue_id, event_type).await
+        && details.iter().any(|d| d == detail)
+    {
+        return;
+    }
+    store.log_event(issue_id, event_type, detail).await;
+}
+
 async fn close_merged_in_repo(
     store: &dyn store::BeadStore,
     repo: &config::RepoConfig,
@@ -3789,14 +3819,14 @@ async fn close_merged_in_repo(
         let pr_ref = vcs::origin_pr_url(resolved, closure.pr_number)
             .unwrap_or_else(|| format!("#{}", closure.pr_number));
         if !dry_run {
-            store.log_event(&b.id, "pr_url", &pr_ref).await;
-            store
-                .log_event(
-                    &b.id,
-                    "github_merge",
-                    &format!("PR #{} merged (local git scan)", closure.pr_number),
-                )
-                .await;
+            log_event_once(store, &b.id, "pr_url", &pr_ref).await;
+            log_event_once(
+                store,
+                &b.id,
+                "github_merge",
+                &format!("PR #{} merged (local git scan)", closure.pr_number),
+            )
+            .await;
         }
 
         if hold_open {
@@ -3815,19 +3845,18 @@ async fn close_merged_in_repo(
                 closure.pr_number, b.id
             );
             if !dry_run {
-                store
-                    .add_comment(
-                        &b.id,
-                        &format!(
-                            "PR #{} merged and linked to this bead, but it was NOT \
-                                 auto-closed because it {reason}. Close it once the \
-                                 remaining work lands.",
-                            closure.pr_number
-                        ),
-                        "rosary",
-                    )
-                    .await
-                    .ok();
+                add_comment_once(
+                    store,
+                    &b.id,
+                    &format!(
+                        "PR #{} merged and linked to this bead, but it was NOT \
+                             auto-closed because it {reason}. Close it once the \
+                             remaining work lands.",
+                        closure.pr_number
+                    ),
+                )
+                .await
+                .ok();
             }
             continue;
         }
@@ -3846,20 +3875,19 @@ async fn close_merged_in_repo(
                 closure.pr_number, b.id, b.acceptance_criteria
             );
             if !dry_run
-                && let Err(e) = store
-                    .add_comment(
-                        &b.id,
-                        &format!(
-                            "PR #{} merged, but NOT auto-closed — this bead's \
-                                 acceptance_criteria requires verification close-merged \
-                                 can't provide: \"{}\". Close manually once actually \
-                                 verified, or update the condition if a merge alone is \
-                                 sufficient.",
-                            closure.pr_number, b.acceptance_criteria
-                        ),
-                        "rosary",
-                    )
-                    .await
+                && let Err(e) = add_comment_once(
+                    store,
+                    &b.id,
+                    &format!(
+                        "PR #{} merged, but NOT auto-closed — this bead's \
+                             acceptance_criteria requires verification close-merged \
+                             can't provide: \"{}\". Close manually once actually \
+                             verified, or update the condition if a merge alone is \
+                             sufficient.",
+                        closure.pr_number, b.acceptance_criteria
+                    ),
+                )
+                .await
             {
                 eprintln!(
                     "close-merged --local: failed to record refusal comment for {}: {e:#}",
@@ -4295,6 +4323,113 @@ mod tests {
             comments.iter().any(|c| c.text.contains("NOT auto-closed")
                 && c.text.contains("cargo test -p widget must pass")),
             "refusal must be recorded as a comment naming the unmet condition, got: {comments:?}"
+        );
+    }
+
+    /// A repo with one merged `[testrepo-abc123] … (#1)` commit and that bead,
+    /// for tests that run the sweep more than once.
+    async fn merged_pr_fixture(
+        issue_type: &str,
+        acceptance_criteria: &str,
+    ) -> (tempfile::TempDir, config::Config) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        tgit(root, &["init", "-q", "-b", "main"]);
+        tgit(root, &["config", "user.email", "t@t.invalid"]);
+        tgit(root, &["config", "user.name", "t"]);
+        tgit(root, &["config", "commit.gpgsign", "false"]);
+        std::fs::write(root.join("f"), "x").unwrap();
+        tgit(root, &["add", "f"]);
+        tgit(
+            root,
+            &["commit", "-q", "-m", "[testrepo-abc123] fix: widget (#1)"],
+        );
+        let store = bead_sqlite::connect_bead_store(&root.join(".beads"))
+            .await
+            .unwrap();
+        store
+            .create_bead_full(store::NewBead {
+                id: "testrepo-abc123".to_string(),
+                title: "Fix widget".to_string(),
+                priority: 1,
+                issue_type: issue_type.to_string(),
+                acceptance_criteria: acceptance_criteria.to_string(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let cfg = config::Config {
+            repo: vec![config::RepoConfig {
+                name: "testrepo".to_string(),
+                path: root.to_path_buf(),
+                lang: None,
+                self_managed: false,
+                approval: config::DispatchApproval::Approved,
+            }],
+            ..Default::default()
+        };
+        (dir, cfg)
+    }
+
+    /// Comments on the fixture bead (deleted ones included) containing `needle`.
+    async fn fixture_comments_containing(dir: &tempfile::TempDir, needle: &str) -> usize {
+        let store = bead_sqlite::connect_bead_store(&dir.path().join(".beads"))
+            .await
+            .unwrap();
+        let comments = store.list_comments("testrepo-abc123", true).await.unwrap();
+        comments.iter().filter(|c| c.text.contains(needle)).count()
+    }
+
+    /// rosary-5a6db9: the sweep runs every ~15 minutes, and a bead whose
+    /// condition asks for more than a merge stays open, so every run re-matches
+    /// the same merged PR. It posted the same refusal each time: mache-1bf0d8
+    /// collected 75 identical copies, enough to overflow the MCP output limit.
+    /// A second sweep over an unchanged merge must write nothing new, while the
+    /// summary still counts the refusal each run.
+    #[tokio::test]
+    async fn close_merged_local_refusal_is_written_once_across_sweeps() {
+        let (dir, cfg) = merged_pr_fixture("task", "cargo test -p widget must pass").await;
+        for run in 1..=2 {
+            let summary = run_close_merged_local_with_config(&cfg, None, false)
+                .await
+                .unwrap();
+            assert_eq!(
+                summary.refused_unmet_condition, 1,
+                "run {run} still counts it"
+            );
+        }
+        assert_eq!(
+            fixture_comments_containing(&dir, "NOT auto-closed").await,
+            1,
+            "a second sweep over the same merged PR must not repeat the refusal"
+        );
+        let store = bead_sqlite::connect_bead_store(&dir.path().join(".beads"))
+            .await
+            .unwrap();
+        for event in ["pr_url", "github_merge"] {
+            let details = store
+                .list_event_details("testrepo-abc123", event)
+                .await
+                .unwrap();
+            assert_eq!(details.len(), 1, "{event} logged once, got {details:?}");
+        }
+    }
+
+    /// rosary-5a6db9: the held-open branch (planning beads, open children)
+    /// re-posted its comment every sweep the same way.
+    #[tokio::test]
+    async fn close_merged_local_held_open_comment_is_written_once_across_sweeps() {
+        let (dir, cfg) = merged_pr_fixture("epic", "").await;
+        for _ in 0..2 {
+            let summary = run_close_merged_local_with_config(&cfg, None, false)
+                .await
+                .unwrap();
+            assert_eq!(summary.held_open, 1);
+        }
+        assert_eq!(
+            fixture_comments_containing(&dir, "was NOT auto-closed because").await,
+            1,
+            "a second sweep must not repeat the held-open comment"
         );
     }
 
